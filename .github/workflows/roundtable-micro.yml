@@ -1,0 +1,69 @@
+name: Roundtable Microservices
+on:
+  push:
+    branches: ['roundtable-micro/20261220-220227-99ff7b']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build Spring modules
+        run: |
+          set -eu
+          mkdir -p release/site release/apps
+          mvn -B -ntp clean package
+          set -- catalog/target/*.jar
+          test "$#" -eq 1
+          test -s "$1"
+          cp "$1" release/apps/catalog.jar
+          set -- gateway/target/*.jar
+          test "$#" -eq 1
+          test -s "$1"
+          cp "$1" release/apps/gateway.jar
+          set -- stock/target/*.jar
+          test "$#" -eq 1
+          test -s "$1"
+          cp "$1" release/apps/stock.jar
+      - name: Build Vue
+        run: |
+          set -eu
+          cd storefront
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          test -s dist/index.html
+          test -z "$(find dist -type l -print -quit)"
+          cp -R dist/. "$GITHUB_WORKSPACE/release/site/"
+      - name: Verify service archives
+        run: |
+          set -eu
+          printf "%s\n" "$GITHUB_SHA" > release/revision.txt
+          cp db/schema.sql release/init.sql
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import zipfile
+          for f in Path("release/apps").glob("*.jar"):
+              with zipfile.ZipFile(f) as jar:
+                  assert jar.testzip() is None and any(x.startswith("BOOT-INF/classes/") for x in jar.namelist())
+          assert Path("release/init.sql").read_bytes().strip().lower().startswith(b"set names utf8mb4;")
+          PY
+      - name: Upload microservices
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: roundtable-micro
+          path: release/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
