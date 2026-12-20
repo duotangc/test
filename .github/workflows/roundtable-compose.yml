@@ -1,0 +1,62 @@
+name: Roundtable Compose
+on:
+  push:
+    branches:
+      - 'roundtable-compose/20261220-220227-99ff7b'
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build Spring Boot
+        run: |
+          mkdir -p release/site
+          mvn -B -ntp -f backend/pom.xml package
+          cp backend/target/board-1.0.0.jar release/service.jar
+      - name: Build Vue
+        run: |
+          cd frontend
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          node --check dist/app.js
+          cp dist/index.html dist/board.css dist/app.js ../release/site/
+      - name: Compose integration
+        run: |
+          set -eu
+          export MYSQL_PASSWORD="$(openssl rand -hex 24)"
+          export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 24)"
+          export CONFIG_TREE="$RUNNER_TEMP/creds/"
+          mkdir -m 700 "$CONFIG_TREE"
+          printf %s "$MYSQL_PASSWORD" > "$CONFIG_TREE/spring.datasource.password"
+          export KEY_FILE="$CONFIG_TREE/operator"
+          openssl rand -hex 32 > "$KEY_FILE"
+          export DB_HOST=127.0.0.1 REVISION="$GITHUB_SHA"
+          cp database/001.sql release/init.sql
+          echo "$REVISION" > release/revision.txt
+          docker compose -f integration.yml up -d --wait --wait-timeout 180
+          java -jar release/service.jar > "$RUNNER_TEMP/spring.log" 2>&1 &
+          APP_PID=$!
+          trap 'kill $APP_PID || true; docker compose -f integration.yml down -v' EXIT
+          python3 -I integration.py
+      - name: Upload Compose bundle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: roundtable-compose
+          path: release/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
