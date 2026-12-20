@@ -1,0 +1,145 @@
+name: Roundtable Compose
+on:
+  push:
+    branches: ['roundtable-compose/20261221-003944-ae8906']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build Spring Boot
+        run: |
+          set -eu
+          mkdir -p release/site
+          test ! -e services/library/src/main/java/library/RoundtableProbe.java
+          cat > services/library/src/main/java/library/RoundtableProbe.java <<'RTJAVA'
+          package library;
+          import java.util.Map;
+          import java.nio.file.*;
+          import org.springframework.jdbc.core.JdbcTemplate;
+          import org.springframework.http.HttpStatus;
+          import org.springframework.web.bind.annotation.*;
+          import org.springframework.web.server.ResponseStatusException;
+          @RestController
+          public final class RoundtableProbe {
+              private final JdbcTemplate sql;
+              private final String key;
+              private final String revision;
+              public RoundtableProbe(JdbcTemplate sql) throws Exception {
+                  this.sql=sql;
+                  this.key=Files.readString(Path.of(System.getenv("KEY_FILE"))).strip();
+                  this.revision=System.getenv("REVISION");
+                  if (key.length()<32 || revision==null) throw new IllegalStateException("deployment configuration");
+              }
+              @GetMapping("/_rt/health")
+              public Map<String,Object> health(){
+                  return Map.of("revision",revision,"ok",true,"checks",sql.queryForObject("SELECT COUNT(*) FROM _rt_receipts",Long.class));
+              }
+              @PostMapping("/_rt/probe/{code}")
+              public Map<String,Object> probe(@PathVariable("code") String code,@RequestHeader(value="X-Operator",defaultValue="") String token) {
+                  if(!key.equals(token)) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+                  if(!code.matches("[0-9a-f]{24}"))throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+                  return Map.of("written",sql.update("INSERT INTO _rt_receipts(code) VALUES(?)",code));
+              }
+          }
+          RTJAVA
+          mvn -B -ntp -f services/library/pom.xml package
+          set -- services/library/target/*.jar
+          test "$#" -eq 1
+          cp "$1" release/service.jar
+      - name: Build Vue
+        run: |
+          set -eu
+          cd storefront
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          test -s dist/index.html
+          test -z "$(find dist -type l -print -quit)"
+          cp -R dist/. "$GITHUB_WORKSPACE/release/site/"
+      - name: Compose integration
+        run: |
+          set -eu
+          export MYSQL_PASSWORD="$(openssl rand -hex 24)" MYSQL_ROOT_PASSWORD="$(openssl rand -hex 24)"
+          export CONFIG_TREE="$RUNNER_TEMP/credentials/"
+          mkdir -m 700 "$CONFIG_TREE"
+          printf %s "$MYSQL_PASSWORD" > "$CONFIG_TREE/spring.datasource.password"
+          export KEY_FILE="$CONFIG_TREE/operator"
+          openssl rand -hex 32 > "$KEY_FILE"
+          export DB_HOST=127.0.0.1 REVISION="$GITHUB_SHA" SERVER_PORT=8080
+          export SPRING_CONFIG_IMPORT="configtree:$CONFIG_TREE" SPRING_DATASOURCE_USERNAME=board SPRING_SQL_INIT_MODE=never
+          export SPRING_DATASOURCE_URL='jdbc:mysql://127.0.0.1:3306/board?allowPublicKeyRetrieval=true&sslMode=PREFERRED&connectionTimeZone=UTC'
+          printf '%s\n' "$REVISION" > release/revision.txt
+          python3 -I - <<'RTSQL'
+          from pathlib import Path
+          sql=Path('infra/mysql/catalog.sql').read_bytes().decode('utf-8-sig').rstrip()
+          Path('release/init.sql').write_text("SET NAMES utf8mb4;\n"+sql+"\nCREATE TABLE IF NOT EXISTS _rt_receipts(code CHAR(24) PRIMARY KEY,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);\n",encoding="utf-8")
+          RTSQL
+          cat > integration-rt.yml <<'RTDB'
+          services:
+            db:
+              image: mysql@sha256:539c92df902f18a8128404ed8f13ed30a5fb12ae6b0849187aafaa0e278cf7c0
+              ports: ["127.0.0.1:3306:3306"]
+              environment:
+                MYSQL_DATABASE: board
+                MYSQL_USER: board
+                MYSQL_PASSWORD:
+                MYSQL_ROOT_PASSWORD:
+              volumes:
+                - ./release/init.sql:/docker-entrypoint-initdb.d/001.sql:ro
+              healthcheck:
+                test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+                interval: 3s
+                retries: 45
+                timeout: 3s
+          RTDB
+          trap 'docker compose -f integration-rt.yml down -v' EXIT
+          docker compose -f integration-rt.yml up -d --wait --wait-timeout 180
+          java -jar release/service.jar > "$RUNNER_TEMP/spring.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true; docker compose -f integration-rt.yml down -v' EXIT
+          python3 -I - <<'RTPY'
+          import urllib.request as u,urllib.error,json,time,secrets,os
+          def req(p,key=None):
+              h={'X-Operator':key} if key else {}
+              r=u.Request('http://127.0.0.1:8080'+p,headers=h,method='POST' if 'probe/' in p else 'GET')
+              with u.urlopen(r,timeout=4) as f:
+                  assert f.status==200 and f.geturl()==r.full_url
+                  return json.load(f)
+          for i in range(75):
+              try:
+                  v=req('/_rt/health')
+                  assert v['ok'] and v['revision']==os.environ['REVISION']
+                  break
+              except OSError:time.sleep(1)
+          else:raise SystemExit('server not ready')
+          assert isinstance(req('/api/books'),(dict,list))
+          url='/_rt/probe/'+secrets.token_hex(12)
+          try:
+              req(url)
+              raise AssertionError('missing write protection')
+          except urllib.error.HTTPError as e:assert e.code==403
+          assert req(url,open(os.environ['KEY_FILE']).read().strip())['written']==1
+          assert req('/_rt/health')['checks']==v['checks']+1
+          print('Database, public read endpoint and internal write guard passed')
+          RTPY
+      - name: Upload Compose bundle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: roundtable-compose
+          path: release/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
