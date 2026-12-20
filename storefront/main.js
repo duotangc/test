@@ -13,7 +13,7 @@ createApp({setup(){
  onMounted(refresh)
  return ()=>h('main',[
    h('header',[h('b','阅览室 / 借阅馆'),h('small',version.value)]),
-   h('section',[h('h1','本周书架'),h('p','可借 '+total.value+' 册')]),
+   h('section',[h('h1','本周书架'),h('span',books.value.length+' 种馆藏'),h('p','可借 '+total.value+' 册')]),
    h('input',{type:'search',placeholder:'搜索书名或分类',onInput:e=>query.value=e.target.value}),
    ...books.value.filter(x=>(x.title+x.shelf).includes(query.value)).map((x,i)=>h('article',[
       h('i',{},'0'+x.id),h('div',[h('b',x.title),h('small',x.shelf)]),h('strong',x.available+' 册')])),
