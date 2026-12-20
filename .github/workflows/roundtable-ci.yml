@@ -1,0 +1,37 @@
+name: Roundtable CI
+on:
+  push:
+    branches:
+      - "roundtable-ci/20261220-220227-99ff7b"
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Capture source
+        run: |
+          python3 -I - <<'PY'
+          import os, json, base64, pathlib
+          names=json.loads(base64.b64decode('WyJyb3VuZHRhYmxlX2RlbW8vbWFpbi5weSIsICJyb3VuZHRhYmxlX2RlbW8vcGFja2luZy5weSIsICJyb3VuZHRhYmxlX2RlbW8vdGVzdF9wYWNraW5nLnB5Il0='))
+          data={n:base64.b64encode(pathlib.Path(n).read_bytes()).decode() for n in names}
+          pathlib.Path(os.environ['RUNNER_TEMP'],'release.json').write_text(json.dumps(dict(sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],files=data)))
+          PY
+      - name: Build
+        run: |
+          python3 -I -m py_compile roundtable_demo/main.py roundtable_demo/packing.py roundtable_demo/test_packing.py
+      - name: Test
+        run: |
+          python3 -I -c 'import runpy,sys,os,unittest; f=sys.argv.pop(); sys.path[:0]=[os.path.dirname(os.path.abspath(f)),os.getcwd()]; m=type('"'"'Tests'"'"',(),runpy.run_path(f)); s=unittest.defaultTestLoader.loadTestsFromModule(m); r=unittest.TextTestRunner(verbosity=2).run(s); sys.exit(not (r.testsRun and r.wasSuccessful() and not r.skipped and not r.expectedFailures))' roundtable_demo/test_packing.py
+      - name: Publish verified package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: roundtable-bundle
+          path: ${{ runner.temp }}/release.json
+          if-no-files-found: error
+          retention-days: 7
