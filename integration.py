@@ -11,7 +11,8 @@ for _ in range(60):
 else:raise SystemExit("backend did not become healthy")
 cards=call("cards")
 assert cards["revision"]==os.environ["GITHUB_SHA"]
-assert len(cards["items"])>=1 and cards["items"][0]["lane"]
+assert len(cards["items"])==4 and cards["items"][0]["lane"]=="前端"
+assert cards["items"][2]["title"]=="检查上线后的健康状态"
 first=cards["items"][0]
 path="cards/"+str(first["id"])+"/toggle"
 try:
